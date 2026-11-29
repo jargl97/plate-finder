@@ -33,16 +33,32 @@ const J=(o)=>new Response(JSON.stringify(o),{headers:{"Content-Type":"applicatio
 const MODEL="@cf/meta/llama-3.2-11b-vision-instruct";
 const CAR_PROMPT="Identify the car in this photo. Reply with ONLY one JSON object, nothing else: {\"make\":\"\",\"model\":\"\",\"generation\":\"\",\"year_from\":0,\"year_to\":0}. make is the brand (for example Mercedes-Benz, BMW, Volvo, Saab). model is the model name (for example E-Class, 3 Series, V70, 9-3). generation is the chassis or generation code if you can tell (for example W210, E46, B5), otherwise \"\". year_from and year_to are the production years of that generation, or 0 if unknown.";
 const PLATE_PROMPT="Read the Swedish licence plate on the car in this photo. A plate is 3 letters then 3 digits, for example ABC123. Write every character you can clearly see, and write a ? for each character that is hidden, cut off or too blurry to read, so the answer is always 6 characters, for example TM?4?5. Never guess. Reply with ONLY those 6 characters, or NONE if no plate is visible.";
-async function askAI(env,image,prompt){
-  const run=()=>env.AI.run(MODEL,{messages:[{role:"user",content:prompt}],image,max_tokens:300});
-  let out;
-  try{out=await run()}
-  catch(e){
-    if(!/agree|licen[sc]e|5016/i.test(String((e&&e.message)||e))) throw e;
-    await env.AI.run(MODEL,{prompt:"agree"});   // one-time Meta licence acceptance
-    out=await run();
+let SHAPE=0;
+const SHAPES=[
+  (p,img)=>({prompt:p,image:img,max_tokens:300}),
+  (p,img)=>({messages:[{role:"user",content:[{type:"text",text:p},{type:"image_url",image_url:{url:img}}]}],max_tokens:300}),
+  (p,img)=>({messages:[{role:"system",content:"You are a helpful assistant."},{role:"user",content:p}],image:img,max_tokens:300})
+];
+const txt=out=>typeof out==="string"?out:String((out&&(out.response||(out.result&&out.result.response)))||"");
+async function tryShapes(env,image,prompt){
+  let lastErr;
+  for(let k=0;k<SHAPES.length;k++){
+    const i=(SHAPE+k)%SHAPES.length;
+    try{const out=await env.AI.run(MODEL,SHAPES[i](prompt,image));SHAPE=i;return txt(out)}
+    catch(e){
+      lastErr=e;const m=String((e&&e.message)||e);
+      if(/agree|5016|3036|5035|limit|paid plan/i.test(m)) throw e;   // not an input-format problem
+    }
   }
-  return typeof out==="string"?out:String((out&&(out.response||(out.result&&out.result.response)))||"");
+  throw lastErr;
+}
+async function askAI(env,image,prompt){
+  try{return await tryShapes(env,image,prompt)}
+  catch(e){
+    if(!/agree|5016/i.test(String((e&&e.message)||e))) throw e;
+    await env.AI.run(MODEL,{prompt:"agree"});   // one-time Meta licence acceptance
+    return tryShapes(env,image,prompt);
+  }
 }
 async function vision(req,env){
   if(!env||!env.AI) return J({ok:false,error:"Photo mode needs the Workers AI binding. Add it to your wrangler config: [ai] binding = \"AI\" (see the Cloudflare docs for Workers AI bindings)."});
@@ -51,7 +67,9 @@ async function vision(req,env){
   if(!/^data:image\/(?:jpeg|png|webp|gif);base64,/.test(image)) return J({ok:false,error:"Send a JPEG, PNG or WebP image."});
   let carTxt="",plateTxt="";
   try{[carTxt,plateTxt]=await Promise.all([askAI(env,image,CAR_PROMPT),askAI(env,image,PLATE_PROMPT)])}
-  catch(e){return J({ok:false,error:"AI error: "+((e&&e.message)||e)})}
+  catch(e){
+    const m=String((e&&e.message)||e);
+    return J({ok:false,error:/3036|limit/i.test(m)?"Daily free AI limit reached (10,000 neurons). Try again tomorrow or upgrade to Workers Paid.":/5035|paid plan/i.test(m)?"This AI model needs the Workers Paid plan on your Cloudflare account.":"AI error: "+m})}
   let car={};
   const m=carTxt.match(/\{[\s\S]*?\}/);
   if(m){try{car=JSON.parse(m[0])}catch(e){}}
