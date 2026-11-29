@@ -30,21 +30,36 @@ async function lookup(reg,only){
   return {ok:false,reg,status:tried[tried.length-1].status,error:"all sources failed",tried};
 }
 const J=(o)=>new Response(JSON.stringify(o),{headers:{"Content-Type":"application/json","Access-Control-Allow-Origin":"*"}});
-const VPROMPT="You are looking at a photo of a car, probably in Sweden. Reply with ONLY one JSON object, no markdown, in exactly this shape:\n{\"make\":\"\",\"model\":\"\",\"generation\":\"\",\"year_from\":0,\"year_to\":0,\"plate\":\"\",\"confidence\":0,\"notes\":\"\"}\nmake and model: brand and model in plain English, e.g. \"Mercedes-Benz\" and \"E-Class\", \"BMW\" and \"3 Series\", \"Volvo\" and \"V70\".\ngeneration: the chassis or generation code if you can tell, e.g. \"W210\", \"E46\", \"B5\", \"Mk4\", otherwise \"\".\nyear_from and year_to: production years of that generation, 0 if unknown.\nplate: the Swedish licence plate, always exactly 6 characters: 3 letters then 3 digits (the letters are never I, Q or V). Write each character you can clearly read and a ? for every character that is hidden, cut off, blurry or uncertain, for example \"TM?4?5\". Never guess a character, use ? instead. Use an empty string if no plate is visible at all or you cannot tell which positions are visible.\nconfidence: 0 to 1 for the car identification.\nnotes: one short sentence on what made you choose that generation.";
+const MODEL="@cf/meta/llama-3.2-11b-vision-instruct";
+const CAR_PROMPT="Identify the car in this photo. Reply with ONLY one JSON object, nothing else: {\"make\":\"\",\"model\":\"\",\"generation\":\"\",\"year_from\":0,\"year_to\":0}. make is the brand (for example Mercedes-Benz, BMW, Volvo, Saab). model is the model name (for example E-Class, 3 Series, V70, 9-3). generation is the chassis or generation code if you can tell (for example W210, E46, B5), otherwise \"\". year_from and year_to are the production years of that generation, or 0 if unknown.";
+const PLATE_PROMPT="Read the Swedish licence plate on the car in this photo. A plate is 3 letters then 3 digits, for example ABC123. Write every character you can clearly see, and write a ? for each character that is hidden, cut off or too blurry to read, so the answer is always 6 characters, for example TM?4?5. Never guess. Reply with ONLY those 6 characters, or NONE if no plate is visible.";
+async function askAI(env,image,prompt){
+  const run=()=>env.AI.run(MODEL,{messages:[{role:"user",content:prompt}],image,max_tokens:300});
+  let out;
+  try{out=await run()}
+  catch(e){
+    if(!/agree|licen[sc]e|5016/i.test(String((e&&e.message)||e))) throw e;
+    await env.AI.run(MODEL,{prompt:"agree"});   // one-time Meta licence acceptance
+    out=await run();
+  }
+  return typeof out==="string"?out:String((out&&(out.response||(out.result&&out.result.response)))||"");
+}
 async function vision(req,env){
-  if(!env||!env.ANTHROPIC_API_KEY) return J({ok:false,error:"Photo mode needs an ANTHROPIC_API_KEY secret on this Worker (Settings > Variables and Secrets)."});
+  if(!env||!env.AI) return J({ok:false,error:"Photo mode needs the Workers AI binding. Add it to your wrangler config: [ai] binding = \"AI\" (see the Cloudflare docs for Workers AI bindings)."});
   let b; try{b=await req.json()}catch(e){return J({ok:false,error:"Bad request"})}
-  const m=String(b.image||"").match(/^data:(image\/(?:jpeg|png|webp|gif));base64,([\s\S]+)$/);
-  if(!m) return J({ok:false,error:"Send a JPEG, PNG or WebP image."});
-  let r,j;
-  try{
-    r=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"content-type":"application/json","x-api-key":env.ANTHROPIC_API_KEY,"anthropic-version":"2023-06-01"},
-      body:JSON.stringify({model:env.VISION_MODEL||"claude-sonnet-5-5",max_tokens:500,messages:[{role:"user",content:[{type:"image",source:{type:"base64",media_type:m[1],data:m[2]}},{type:"text",text:VPROMPT}]}]})});
-    j=await r.json();
-  }catch(e){return J({ok:false,error:"Could not reach the vision API"})}
-  if(!r.ok) return J({ok:false,error:"Vision API "+r.status+": "+((j&&j.error&&j.error.message)||"failed")});
-  const t=(j.content||[]).map(c=>c.text||"").join(""), o=t.match(/\{[\s\S]*\}/);
-  try{return J({ok:true,...JSON.parse(o[0])})}catch(e){return J({ok:false,error:"Could not understand the model's answer",raw:t.slice(0,300)})}
+  const image=String(b.image||"");
+  if(!/^data:image\/(?:jpeg|png|webp|gif);base64,/.test(image)) return J({ok:false,error:"Send a JPEG, PNG or WebP image."});
+  let carTxt="",plateTxt="";
+  try{[carTxt,plateTxt]=await Promise.all([askAI(env,image,CAR_PROMPT),askAI(env,image,PLATE_PROMPT)])}
+  catch(e){return J({ok:false,error:"AI error: "+((e&&e.message)||e)})}
+  let car={};
+  const m=carTxt.match(/\{[\s\S]*?\}/);
+  if(m){try{car=JSON.parse(m[0])}catch(e){}}
+  const s=plateTxt.toUpperCase().replace(/[\s\-.]/g,"");
+  const pm=s.match(/[A-Z?]{3}[0-9?]{3}/);
+  const plate=/NONE/.test(s)&&!pm?"":(pm?pm[0]:"");
+  if(!car.make&&!car.model&&!plate) return J({ok:false,error:"The AI could not make sense of that photo. Try a clearer one.",raw:(carTxt+" | "+plateTxt).slice(0,300)});
+  return J({ok:true,make:String(car.make||""),model:String(car.model||""),generation:String(car.generation||""),year_from:+car.year_from||0,year_to:+car.year_to||0,plate,notes:""});
 }
 export default {
   async fetch(req,env){
